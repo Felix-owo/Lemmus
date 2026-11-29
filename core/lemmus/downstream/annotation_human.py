@@ -402,6 +402,57 @@ def _package_version(name: str) -> str:
         return "unknown"
 
 
+def _check_atlas_openmp() -> set[Path] | None:
+    """Reject incompatible OpenMP images before PyTorch starts CPU workers."""
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        return None
+
+    from ctypes import CDLL, c_char_p, c_uint32
+    from importlib.util import find_spec
+
+    dyld = CDLL(None)
+    dyld._dyld_image_count.restype = c_uint32
+    dyld._dyld_get_image_name.argtypes = [c_uint32]
+    dyld._dyld_get_image_name.restype = c_char_p
+    loaded = {
+        Path(os.fsdecode(name)).resolve()
+        for index in range(dyld._dyld_image_count())
+        if (name := dyld._dyld_get_image_name(index)) and name.endswith(b"/libomp.dylib")
+    }
+    paths = [Path(sys.prefix) / "lib/libomp.dylib"]
+    for module, relative in (("torch", "lib/libomp.dylib"), ("sklearn", ".dylibs/libomp.dylib")):
+        spec = find_spec(module)
+        if spec is not None and spec.origin is not None:
+            paths.append(Path(spec.origin).parent / relative)
+    libraries = loaded | {path.resolve() for path in paths if path.is_file()}
+    if len(libraries) > 1:
+        locations = "\n  ".join(map(str, sorted(libraries)))
+        raise RuntimeError(
+            "Atlas 加载或安装了多份 OpenMP 库，无法安全运行 scVI。"
+            "请运行 bash core/doctor.sh conda 重建受管环境，随后重启 Notebook 内核。"
+            f"\n  {locations}"
+        )
+    return loaded
+
+
+def smoke_atlas_openmp() -> None:
+    """Exercise the real deterministic, parallel tensor initialization at build time."""
+    if _check_atlas_openmp() is None:
+        return
+    import torch
+    from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
+
+    expected = (Path(sys.prefix) / "lib/libomp.dylib").resolve()
+    if _check_atlas_openmp() != {expected}:
+        raise RuntimeError("Atlas PyTorch and scikit-learn require the shared Conda libomp")
+    torch.set_num_threads(2)
+    torch.use_deterministic_algorithms(True)
+    weights = torch.empty((512, 512), dtype=torch.float32)
+    weights.fill_(3)
+    if torch.get_num_threads() != 2 or _openmp_effective_n_threads() < 1 or weights.sum().item() != 3 * weights.numel():
+        raise RuntimeError("Atlas native OpenMP tensor smoke failed")
+
+
 def _set_deterministic_seed(seed: int) -> dict[str, object]:
     """Set every RNG used by scArches and require deterministic CPU kernels."""
     import scvi
@@ -432,8 +483,10 @@ def project_query_scvi(
     query_max_epochs: int = 200,
     seed: int = 42,
 ) -> np.ndarray:
+    _check_atlas_openmp()
     import scvi
 
+    _check_atlas_openmp()
     deterministic = _set_deterministic_seed(seed)
 
     model_dir = Path(model_dir)

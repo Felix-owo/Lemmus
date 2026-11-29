@@ -18,9 +18,7 @@ import numpy as np
 import pandas as pd
 from .paths import PIPELINE_ROOT
 from .config import (
-    DROPLET_WHITELIST_ROWS,
-    DROPLET_WHITELIST_SHA256,
-    DROPLET_WHITELIST_URL,
+    DD_CHEMISTRIES,
     PROTOCOLS,
     RNA_RESOLUTION,
     RNA_GENE_EC_ORDER,
@@ -38,7 +36,7 @@ from .inputs import (
 
 
 def droplet_geometry() -> str:
-    """返回 DD-MET5 的物理 R1 条码和 UMI、物理 R2 表达序列布局。"""
+    """返回两种 DD 文库的物理 R1 条码和 UMI、物理 R2 表达序列布局。"""
     return '1{b[17]u[12]x:}2{r:}'
 
 
@@ -79,6 +77,15 @@ def validate_prepared_rna(adata):
             or policy.get('gene_level_ec_order') != RNA_GENE_EC_ORDER
             or not isinstance(excluded, (bool, np.bool_)) or not excluded):
         raise ValueError('RNA stage requires prepared native parsimony-gene counts; rerun prepare-rna-counts')
+
+
+def validate_rna_chemistry(adata, protocol):
+    design = DD_CHEMISTRIES[protocol]
+    quant = adata.uns.get('rna_quantification', {})
+    if (quant.get('protocol') != protocol or quant.get('expected_orientation') != design.orientation
+            or quant.get('whitelist_sha256') != design.whitelist_sha256
+            or quant.get('permit_list_sha256') != design.permit_sha256):
+        raise ValueError(f'Prepared RNA chemistry or whitelist disagrees with {protocol}')
 
 
 def validate_rna_count_matrix(matrix):
@@ -122,7 +129,7 @@ def _prepared_count_matrix(adata):
     return matrix
 
 
-def call_droplet_rna(input_h5ad: Path, calls: Path, qc: Path, rscript: Path) -> None:
+def call_droplet_rna(input_h5ad: Path, calls: Path, qc: Path, rscript: Path, protocol: str = "DD-MET5") -> None:
     """以原生整数背景运行emptyDrops，输入矩阵与调用表共同绑定到最后提交的QC。"""
     import anndata as ad
     import hdf5plugin
@@ -134,7 +141,8 @@ def call_droplet_rna(input_h5ad: Path, calls: Path, qc: Path, rscript: Path) -> 
     source_identity = stable_file_identity(input_h5ad)
     adata = ad.read_h5ad(input_h5ad)
     matrix = sp.csc_matrix(_prepared_count_matrix(adata).T)
-    whitelist = load_droplet_whitelist(droplet_whitelist_path())
+    validate_rna_chemistry(adata, protocol)
+    whitelist = load_droplet_whitelist(droplet_whitelist_path(protocol), protocol)
     if set(map(str, adata.obs_names)) - whitelist:
         raise ValueError('Raw RNA quantification contains a barcode outside the design whitelist')
     if matrix.data.size == 0 or not np.isfinite(matrix.data).all() or (matrix.data < 0).any():
@@ -156,6 +164,8 @@ def call_droplet_rna(input_h5ad: Path, calls: Path, qc: Path, rscript: Path) -> 
             payload['elapsed_seconds'] = time.monotonic()-started
             payload['expected_count_sum'] = float(matrix.sum())
             payload['status'] = 'PASS' if payload['called_cells'] else 'NO_CALLED_CELLS'
+            payload['protocol'] = protocol
+            payload['whitelist_sha256'] = DD_CHEMISTRIES[protocol].whitelist_sha256
             payload['input_contract'] = RNA_CALLING_CONTRACT
             payload['input_counts_sha256'] = source_identity[0]
             payload['calls_sha256'] = sha256_file(folder/'calls.tsv')
@@ -177,10 +187,11 @@ def call_droplet_rna(input_h5ad: Path, calls: Path, qc: Path, rscript: Path) -> 
 def call_droplet_rna_main(argv=None):
     """执行独立 RNA 细胞调用，不读取 DNA 结果或文库对应表。"""
     parser = argparse.ArgumentParser()
+    parser.add_argument('--protocol', choices=DD_CHEMISTRIES, required=True)
     for arg in ('input', 'calls', 'qc', 'rscript'):
         parser.add_argument('--'+arg, type=Path, required=True)
     args = parser.parse_args(argv)
-    call_droplet_rna(args.input, args.calls, args.qc, args.rscript)
+    call_droplet_rna(args.input, args.calls, args.qc, args.rscript, args.protocol)
     return 0
 
 
@@ -550,13 +561,24 @@ def export_rna_counts_main(argv=None):
 
 
 def prepare_rna_counts(input_h5ad: Path, quant_json: Path, reference: Path,
-                       species: str, output_h5ad: Path) -> None:
+                       species: str, output_h5ad: Path, *, protocol: str = 'cabernet',
+                       quant_whitelist: Path | None = None) -> None:
     """保存45S技术计数再投影生物gene；不取整，不更改任何细胞/生物gene计数。"""
     import anndata as ad
     import scipy.sparse as sp
     validate_file_outputs((input_h5ad, quant_json, reference), (output_h5ad,))
     input_identities = {path: file_stat_identity(path) for path in (input_h5ad, quant_json)}
     policy = validate_rna_reference(reference, species)
+    if protocol in DD_CHEMISTRIES:
+        design = DD_CHEMISTRIES[protocol]
+        if quant_whitelist is None:
+            raise ValueError(f'{protocol} requires the native quantification permit list')
+        digest, state = stable_file_identity(quant_whitelist)
+        if digest != design.permit_sha256:
+            raise ValueError(f'{protocol} quantification permit list SHA256 mismatch')
+        input_identities[quant_whitelist] = state
+        policy = {**policy, 'protocol': protocol, 'expected_orientation': design.orientation,
+                  'whitelist_sha256': design.whitelist_sha256, 'permit_list_sha256': digest}
     quant = json.loads(quant_json.read_text())
     if quant.get('resolution_strategy') != 'ParsimonyGene' or quant.get('usa_mode') is not False or quant.get('gene_level_ec_order') != RNA_GENE_EC_ORDER:
         raise ValueError('Production RNA counts require two-column parsimony-gene quantification with canonical gene-equivalence identities')
@@ -565,6 +587,11 @@ def prepare_rna_counts(input_h5ad: Path, quant_json: Path, reference: Path,
         exported_quant = json.loads(data.uns.get('quant_info', ''))
     except (TypeError, ValueError) as error:
         raise ValueError('RNA matrix lacks valid exported quantification metadata; rerun export-rna-counts') from error
+    if protocol in DD_CHEMISTRIES:
+        permit = json.loads(data.uns.get('gpl_info', '{}'))
+        orientation = '+' if design.orientation == 'fw' else '-'
+        if permit.get('expected_ori') != orientation:
+            raise ValueError(f'Native permit-list orientation disagrees with {protocol}')
     if exported_quant != quant:
         raise ValueError('RNA matrix quantification metadata does not match quant.json; rerun export-rna-counts')
     if not data.obs_names.is_unique or not data.var_names.is_unique:
@@ -609,8 +636,11 @@ def prepare_rna_counts_main(argv=None):
     for key in ['input', 'quant-json', 'reference', 'output']:
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--species', required=True)
+    parser.add_argument('--protocol', choices=PROTOCOLS, required=True)
+    parser.add_argument('--quant-whitelist', type=Path)
     a = parser.parse_args(argv)
-    prepare_rna_counts(a.input, a.quant_json, a.reference, a.species, a.output)
+    prepare_rna_counts(a.input, a.quant_json, a.reference, a.species, a.output,
+                       protocol=a.protocol, quant_whitelist=a.quant_whitelist)
     return 0
 
 
@@ -655,7 +685,8 @@ def finalize_rna_h5ad(
         if path is not None:
             identities[Path(path)] = stable_file_identity(path)
     canonical = [str(value) for value in adata.obs_names]
-    if protocol == 'droplet':
+    if protocol in DD_CHEMISTRIES:
+        validate_rna_chemistry(adata, protocol)
         if barcode_map is not None or any(p is None for p in (calls, calling_qc, preprocess_qc, permit_qc, map_info)):
             raise ValueError('Droplet finalization requires independent RNA calls and QC, without Barcode Map')
         if not SAMPLE_ID_PATTERN.fullmatch(sample_id):
@@ -671,6 +702,8 @@ def finalize_rna_h5ad(
         trim = json.loads(preprocess_qc.read_text())
         mapping = json.loads(map_info.read_text())
         permit = json.loads(permit_qc.read_text())
+        if permit.get('expected_ori') != ('+' if DD_CHEMISTRIES[protocol].orientation == 'fw' else '-'):
+            raise ValueError(f'Native permit-list orientation disagrees with {protocol}')
         correction = permit['correction_stats']
         barcode_reads = [correction[key+'_reads'] for key in ('exact', 'corrected', 'ambiguous', 'not_found')]
         if (any(type(n) is not int or n < 0 for n in barcode_reads)
@@ -678,6 +711,10 @@ def finalize_rna_h5ad(
                 or not 0 <= sum(barcode_reads) <= mapping['num_mapped'] <= mapping['num_reads']):
             raise ValueError('Droplet trim/mapping/barcode read accounting failed')
         call_metrics = json.loads(calling_qc.read_text())
+        design = DD_CHEMISTRIES[protocol]
+        if (trim.get('protocol') != protocol or call_metrics.get('protocol') != protocol
+                or call_metrics.get('whitelist_sha256') != design.whitelist_sha256):
+            raise ValueError('RNA preprocessing/calling chemistry or whitelist disagrees with the selected protocol')
         if (call_metrics.get('input_contract') != RNA_CALLING_CONTRACT
                 or call_metrics.get('input_counts_sha256') != identities[source][0]
                 or call_metrics.get('calls_sha256') != identities[Path(calls)][0]):
@@ -697,8 +734,10 @@ def finalize_rna_h5ad(
             adata.obs['emptyDrops_'+key] = frame[key].to_numpy()
         adata.obs['emptyDrops_Limited'] = pd.array(frame['Limited'], dtype='boolean')
         adata.obs['rna_called'] = True
-        adata.obs['protocol'] = 'droplet'
+        adata.obs['protocol'] = protocol
     else:
+        if adata.uns.get('rna_quantification', {}).get('protocol') in DD_CHEMISTRIES:
+            raise ValueError('Cannot finalize DD quantification as Cabernet')
         metadata = build_rna_cell_metadata(
             barcode_map, canonical, sample_id=sample_id, rna_sample=rna_sample
         )
@@ -726,10 +765,10 @@ def finalize_rna_h5ad(
     adata.obs["subunit_count_mass_fraction"] = 0.0
 
     provenance = dict(adata.uns.get("rna_darlin_pipeline", {}))
-    if protocol == 'droplet':
-        provenance.update(protocol='droplet', chemistry='DD-MET5', geometry=droplet_geometry(),
-                          expected_orientation='rc', whitelist_sha256=DROPLET_WHITELIST_SHA256,
-                          whitelist_source=DROPLET_WHITELIST_URL, whitelist_rows=DROPLET_WHITELIST_ROWS,
+    if protocol in DD_CHEMISTRIES:
+        provenance.update(protocol=protocol, chemistry=protocol, geometry=droplet_geometry(),
+                          expected_orientation=design.orientation, whitelist_sha256=design.whitelist_sha256,
+                          whitelist_source=design.whitelist_url, whitelist_rows=design.whitelist_rows,
                           calling=call_metrics, preprocessing=trim, barcode_correction=correction,
                           barcode_correction_version=permit['version_str'],
                           mapping={k:mapping[k] for k in ('num_reads','num_mapped')})

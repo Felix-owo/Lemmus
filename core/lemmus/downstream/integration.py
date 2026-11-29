@@ -12,8 +12,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from lemmus.config import SAMPLE_ID_PATTERN
-from lemmus.io import validate_delimited_records
+from lemmus.config import DD_CHEMISTRIES, DROPLET_WHITELIST_SHA256, MET3_MAP_SHA256, SAMPLE_ID_PATTERN
+from lemmus.inputs import load_met3_barcode_pairs, met3_map_path
+from lemmus.io import sha256_file, validate_delimited_records
 from .config import (
     DNA_CPG_COUNT_COLUMNS,
     DownstreamQCError,
@@ -56,12 +57,28 @@ def _match_cells_by_clone_plate(keys: pd.DataFrame, rna: pd.DataFrame) -> dict[s
     return mapping
 
 
+def validate_droplet_barcode_pairing(source):
+    """Verify the barcode pairing resource recorded by a joint result before it is reused."""
+    protocol = source.get('protocol')
+    if protocol not in DD_CHEMISTRIES:
+        raise DownstreamQCError('Integration is missing a DD-MET3 or DD-MET5 protocol')
+    if protocol == 'DD-MET3':
+        if (source.get('barcode_pairing_sha256') != MET3_MAP_SHA256
+                or sha256_file(met3_map_path()) != MET3_MAP_SHA256):
+            raise DownstreamQCError('DD-MET3 barcode pairing table SHA256 mismatch')
+    elif 'barcode_pairing_sha256' in source:
+        raise DownstreamQCError('DD-MET5 integration contains a DD-MET3 barcode pairing table')
+
+
 def resolve_droplet_library_map(dna_manifest, rna_identity):
     """只从 sealed DNA manifest 解析可选 RNA raw 关联；留空的文库保持未关联。"""
     if dna_manifest is None or rna_identity is None:
         raise DownstreamQCError('Droplet linking requires sealed DNA manifest and RNA.h5ad identity')
-    if 'protocol' not in dna_manifest or set(dna_manifest['protocol']) != {'droplet'}:
-        raise DownstreamQCError('Explicit Droplet library mapping requires a Droplet DNA delivery')
+    protocols = set(dna_manifest.get('protocol', ()))
+    if (len(protocols) != 1 or not protocols.issubset(DD_CHEMISTRIES)
+            or set(rna_identity.get('protocol', ())) != protocols):
+        raise DownstreamQCError('DNA and RNA must declare the same DD-MET3 or DD-MET5 protocol')
+    protocol, = protocols
     dna = _identity_frame(dna_manifest, ('project_sample_id',), 'DNA sealed manifest')
     if 'rna_sample' not in dna:
         raise DownstreamQCError('DNA sealed manifest lacks rna_sample')
@@ -79,8 +96,11 @@ def resolve_droplet_library_map(dna_manifest, rna_identity):
     if set(pairs.rna_sample) - set(rna.rna_sample):
         raise DownstreamQCError('DNA rna_sample references a library absent from finalized RNA results')
     result = pairs.sort_values('dna_project_sample_id').reset_index(drop=True)
-    result.attrs['source'] = {'mode': 'sealed_dna_manifest',
+    result.attrs['source'] = {'mode': 'sealed_dna_manifest', 'protocol': protocol,
         'sha256': hashlib.sha256(result.to_csv(index=False).encode()).hexdigest()}
+    if protocol == 'DD-MET3':
+        result.attrs['source']['barcode_pairing_sha256'] = MET3_MAP_SHA256
+    validate_droplet_barcode_pairing(result.attrs['source'])
     return result
 
 
@@ -90,9 +110,9 @@ def validate_droplet_integration_links(summary, dna_manifest, rna_libraries):
         raise DownstreamQCError('整合缺少 sealed 文库关联证明，请重新运行整合')
     columns = ('dna_project_sample_id', 'rna_sample', 'rna_project_sample_id', 'protocol')
     links = _identity_frame(pd.DataFrame(summary['library_links'], columns=columns), columns, 'Integration library links')
-    if not links.protocol.eq('droplet').all():
-        raise DownstreamQCError('整合文库协议不一致，请重新运行整合')
     expected = resolve_droplet_library_map(dna_manifest, rna_libraries)
+    if not links.protocol.eq(expected.attrs['source']['protocol']).all():
+        raise DownstreamQCError('整合文库协议不一致，请重新运行整合')
     pairs = links[['dna_project_sample_id', 'rna_sample']].sort_values('dna_project_sample_id')
     if (summary.get('library_map') != expected.attrs['source']
             or pairs.to_dict('records') != expected.to_dict('records')):
@@ -112,6 +132,9 @@ def integrate_droplet_qc(rna_qc, dna_qc, dna_manifest, rna_identity):
     rm = _identity_frame(rna_identity, ('Sample_ID', 'sample_id', 'rna_sample', 'RNA_Barcode'), 'RNA.h5ad identity')
     dm = _identity_frame(dna_manifest, ('sample_id', 'project_sample_id', 'protocol', 'dna_barcode'), 'DNA sealed manifest')
     links = resolve_droplet_library_map(dna_manifest, rm)
+    protocol = links.attrs['source']['protocol']
+    pairs = load_met3_barcode_pairs() if protocol == 'DD-MET3' else None
+    mapped_rna = set(pairs.values()) if pairs is not None else None
     for frame, col, label in ((rna,'Sample_ID','RNA QC'), (dna,'Sample_ID','DNA QC'),
                               (rm,'Sample_ID','RNA identity'), (dm,'sample_id','DNA manifest')):
         if frame[col].duplicated().any():
@@ -120,9 +143,10 @@ def integrate_droplet_qc(rna_qc, dna_qc, dna_manifest, rna_identity):
         if col not in frame or frame[col].fillna('').astype(str).ne('').any():
             raise DownstreamQCError('Droplet cells require empty PlateID')
         frame[col] = ''
-    for frame, lib, bc in ((rm,'rna_sample','RNA_Barcode'), (dm,'project_sample_id','dna_barcode')):
-        if frame[[lib,bc]].duplicated().any() or not frame[bc].map(lambda x: bool(re.fullmatch('[AGT]{17}',x))).all():
-            raise DownstreamQCError('Droplet canonical barcodes must be unique AGT17 within each library')
+    for frame, lib, bc, alphabet in ((rm, 'rna_sample', 'RNA_Barcode', DD_CHEMISTRIES[protocol].barcode_alphabet),
+                                     (dm, 'project_sample_id', 'dna_barcode', 'AGT')):
+        if frame[[lib, bc]].duplicated().any() or not frame[bc].str.fullmatch(f'[{alphabet}]{{17}}').all():
+            raise DownstreamQCError(f'{protocol} {bc} must be a unique {alphabet} 17-mer within each library')
     if not dm['sample_id'].eq(dm['project_sample_id'] + '_' + dm['dna_barcode']).all():
         raise DownstreamQCError('DNA Droplet cell ID disagrees with sealed project_sample_id and dna_barcode')
     if not rm['Sample_ID'].eq(rm['sample_id'] + '_' + rm['RNA_Barcode']).all():
@@ -144,13 +168,17 @@ def integrate_droplet_qc(rna_qc, dna_qc, dna_manifest, rna_identity):
     records, consumed = [], set()
     for d in dm.itertuples(index=False):
         raw = by_dna.get(d.project_sample_id, '')
-        r = rna_index.get((raw,d.dna_barcode))
+        target = d.dna_barcode if pairs is None else pairs.get(d.dna_barcode)
+        r = rna_index.get((raw, target))
         if r is not None:
             consumed.add(r.Sample_ID)
         dq, rq = d.sample_id in dna_ids, r is not None and r.Sample_ID in rna_ids
         missing = ([] if dq else ['dna_result_missing']) + ([] if r is None or rq else ['rna_qc_missing'])
         records.append(dict(dna_project_sample_id=d.project_sample_id, rna_sample=raw,
-            rna_project_sample_id=raw_to_sample.get(raw,''), barcode=d.dna_barcode,
+            rna_project_sample_id=raw_to_sample.get(raw,''), dna_barcode=d.dna_barcode,
+            rna_barcode='' if r is None else r.RNA_Barcode, protocol=protocol,
+            barcode_mapping_status=('unlinked_library' if not raw else 'missing_mapping' if target is None
+                                    else 'counterpart_uncalled' if r is None else 'paired'),
             dna_cell_id=d.sample_id, rna_cell_id='' if r is None else r.Sample_ID,
             membership='unmapped_dna_library' if not raw else ('both' if r is not None else 'dna_only'),
             result_status=';'.join(missing) or 'available', dna_qc_available=dq, rna_qc_available=rq,
@@ -162,13 +190,15 @@ def integrate_droplet_qc(rna_qc, dna_qc, dna_manifest, rna_identity):
         dq = by_rna.get(r.rna_sample,'')
         rq = r.Sample_ID in rna_ids
         records.append(dict(dna_project_sample_id=dq, rna_sample=r.rna_sample,
-            rna_project_sample_id=r.sample_id, barcode=r.RNA_Barcode,
+            rna_project_sample_id=r.sample_id, dna_barcode='', rna_barcode=r.RNA_Barcode, protocol=protocol,
+            barcode_mapping_status=('unlinked_library' if not dq else
+                'missing_mapping' if mapped_rna is not None and r.RNA_Barcode not in mapped_rna else 'counterpart_uncalled'),
             dna_cell_id='', rna_cell_id=r.Sample_ID,
             membership='rna_only' if dq else 'unmapped_rna_library',
             result_status='available' if rq else 'rna_qc_missing',
             dna_qc_available=False, rna_qc_available=rq, dna_analysis_status='',
             rna_qc_pass=getattr(r,'qc_pass',None)))
-    ledger = pd.DataFrame(records).sort_values(['dna_project_sample_id','rna_sample','barcode']).reset_index(drop=True)
+    ledger = pd.DataFrame(records).sort_values(['dna_project_sample_id','rna_sample','dna_barcode','rna_barcode']).reset_index(drop=True)
     common = ledger.loc[ledger['membership'].eq('both') & ledger['dna_qc_available'] & ledger['rna_qc_available']]
     rpart = rna.set_index('Sample_ID').loc[common['rna_cell_id']].reset_index()
     dpart = dna.set_index('Sample_ID').loc[common['dna_cell_id']].reset_index()
@@ -177,7 +207,7 @@ def integrate_droplet_qc(rna_qc, dna_qc, dna_manifest, rna_identity):
     result = _merge_on_ids(rpart,dpart)
     result.attrs['cell_links'] = ledger
     result.attrs['library_links'] = [dict(dna_project_sample_id=k, rna_sample=v,
-        rna_project_sample_id=raw_to_sample[v], protocol='droplet') for k,v in sorted(by_dna.items())]
+        rna_project_sample_id=raw_to_sample[v], protocol=protocol) for k,v in sorted(by_dna.items())]
     result.attrs['library_map'] = links.attrs['source']
     return result
 
@@ -190,8 +220,9 @@ def integrate_dna_qc(
     rna_identity: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """按已发布 DNA 关联、RNA.h5ad 原始文库身份和 PlateID 一对一整合，保留 RNA 侧身份。"""
-    is_droplet = dna_manifest is not None and 'protocol' in dna_manifest and dna_manifest['protocol'].eq('droplet').any()
-    if is_droplet:
+    is_droplet = dna_manifest is not None and 'protocol' in dna_manifest and dna_manifest['protocol'].isin(DD_CHEMISTRIES).any()
+    if is_droplet or (rna_identity is not None and 'protocol' in rna_identity
+                      and rna_identity['protocol'].isin(DD_CHEMISTRIES).any()):
         return integrate_droplet_qc(rna_qc, dna_qc, dna_manifest, rna_identity)
     identity = ("Sample_ID", "CloneID", "PlateID")
     rna = _identity_frame(rna_qc, identity, "RNA QC table")
@@ -378,6 +409,12 @@ def load_dna_qc(dna_project_dir: Path, *, expected_reference: str | None = None)
             or marker.get("pipeline", {}).get("name") != "Alopex"
             or Path(project_path).resolve() != root):
         raise DownstreamQCError("DNA run_manifest.json is not a current complete delivery")
+    run = marker["run"]
+    protocol = run.get("protocol")
+    if protocol in DD_CHEMISTRIES:
+        expected_tag = "trimmed_r1_insert_prefix12" if protocol == "DD-MET3" else "library_umi12"
+        if run.get("barcode_design_sha256") != DROPLET_WHITELIST_SHA256 or run.get("tag_source") != expected_tag:
+            raise DownstreamQCError("DNA delivery tag source or barcode design disagrees with its protocol")
     dna_reference = marker["run"].get("species")
     if expected_reference is not None and dna_reference != expected_reference:
         raise DownstreamQCError(
@@ -406,7 +443,10 @@ def load_dna_qc(dna_project_dir: Path, *, expected_reference: str | None = None)
         raise DownstreamQCError(f"DNA sealed sample_manifest.tsv lacks required columns: {missing}")
     if manifest["sample_id"].duplicated().any():
         raise DownstreamQCError("DNA sealed sample_manifest.tsv sample_id is not unique")
-    droplets = manifest["protocol"].eq("droplet")
+    droplets = manifest["protocol"].isin(DD_CHEMISTRIES)
+    if manifest["protocol"].eq("droplet").any() or (droplets.any() and
+            (not droplets.all() or set(manifest.protocol) != {marker["run"].get("protocol")})):
+        raise DownstreamQCError("DNA sealed manifest and delivery protocol disagree or use the old droplet name")
     if not manifest["project_sample_id"].str.fullmatch(SAMPLE_ID_PATTERN, na=False).all():
         raise DownstreamQCError("DNA sealed manifest has an invalid project_sample_id")
     if not manifest["dna_raw_sample"].str.fullmatch(SAMPLE_ID_PATTERN, na=False).all():

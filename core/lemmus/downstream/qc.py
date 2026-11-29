@@ -11,8 +11,8 @@ from datetime import datetime, timezone
 from time import perf_counter
 from pathlib import Path
 import pandas as pd
-from lemmus.config import ConfigError, load_config
-from lemmus.rna import validate_prepared_rna, validate_rna_count_matrix
+from lemmus.config import DD_CHEMISTRIES, ConfigError, load_config
+from lemmus.rna import validate_prepared_rna, validate_rna_chemistry, validate_rna_count_matrix
 from lemmus.paths import PIPELINE_ROOT, project_results_root
 from lemmus.inputs import read_manifest, validate_barcode_map_provenance
 from lemmus.io import read_delimited_frame
@@ -36,6 +36,7 @@ from ..io import (
 )
 from .integration import (
     integrate_dna_qc,
+    validate_droplet_integration_links,
     load_dna_qc,
 )
 from .io import (
@@ -91,7 +92,7 @@ def _validate_rna_libraries(project_dir: Path, obs: pd.DataFrame) -> Path:
     if not manifest_path.is_absolute():
         manifest_path = Path(project_dir)/manifest_path
     try:
-        fields, rows = read_manifest(manifest_path)
+        fields, rows = read_manifest(manifest_path, expected_protocol=config["pipeline_mode"])
     except ValueError as exc:
         raise DownstreamQCError(f'Invalid RNA manifest: {exc}') from exc
     manifest = pd.DataFrame(rows, columns=fields)
@@ -113,10 +114,10 @@ def _validate_rna_libraries(project_dir: Path, obs: pd.DataFrame) -> Path:
     sample = obs['sample_id'].astype(str)
     barcode = obs['RNA_Barcode'].astype(str)
     actual_ids = obs['Sample_ID'].astype(str) if 'Sample_ID' in obs else obs.index.astype(str)
-    if config.get('pipeline_mode') == 'droplet':
-        if 'protocol' not in obs or not obs['protocol'].eq('droplet').all():
+    if config['pipeline_mode'] in DD_CHEMISTRIES:
+        if 'protocol' not in obs or not obs['protocol'].eq(config['pipeline_mode']).all():
             raise DownstreamQCError('Finalized RNA protocol identity disagrees with Droplet config')
-        if not obs['PlateID'].eq('').all() or not barcode.str.fullmatch('[ACGT]{17}').all():
+        if not obs['PlateID'].eq('').all() or not barcode.str.fullmatch(f"[{DD_CHEMISTRIES[config['pipeline_mode']].barcode_alphabet}]{{17}}").all():
             raise DownstreamQCError('Finalized Droplet cell identity requires an explicit CB17 barcode and empty PlateID')
         for _, group in obs.groupby('sample_id', observed=True, sort=False):
             orders = group['Cell_Order'].astype(str)
@@ -157,19 +158,21 @@ def _validate_rna_libraries(project_dir: Path, obs: pd.DataFrame) -> Path:
     return manifest_path
 
 
-def _validate_rna_reference(adata, reference: str) -> None:
+def _validate_rna_reference(adata, reference: str, protocol: str | None = None) -> None:
+    if protocol in DD_CHEMISTRIES:
+        validate_rna_chemistry(adata, protocol)
     if adata.uns['rna_quantification'].get('species') != reference:
         raise ValueError(f'Finalized RNA reference disagrees with project reference {reference!r}')
 
 
-def _load_rna_h5ad_obs(h5ad_path: Path, *, reference: str | None = None) -> pd.DataFrame:
+def _load_rna_h5ad_obs(h5ad_path: Path, *, reference: str | None = None, protocol: str | None = None) -> pd.DataFrame:
     import anndata as ad
 
     adata = ad.read_h5ad(h5ad_path, backed="r")
     try:
         validate_prepared_rna(adata)
         if reference is not None:
-            _validate_rna_reference(adata, reference)
+            _validate_rna_reference(adata, reference, protocol)
         obs = adata.obs.copy()
         obs.insert(0, "Sample_ID", obs.index.astype(str))
     except ValueError as exc:
@@ -213,7 +216,7 @@ def build_rna_qc_table(project_dir: Path) -> tuple[pd.DataFrame, dict]:
 
     frames = []
     for h5ad_path in h5ad_paths:
-        frame = _load_rna_h5ad_obs(h5ad_path, reference=reference)
+        frame = _load_rna_h5ad_obs(h5ad_path, reference=reference, protocol=config['pipeline_mode'])
         frame["Sample_ID"] = frame["Sample_ID"].astype(str)
         duplicates = frame.loc[frame["Sample_ID"].duplicated(), "Sample_ID"].unique().tolist()
         if duplicates:
@@ -340,7 +343,7 @@ def _qc_snapshot_id(project_dir: Path) -> str:
     files = [config_rel, str(cfg.get('sample_manifest','00_config/sample_manifest.tsv'))]
     rna_paths = _rna_h5ad_paths(project_dir, cfg)
     files += [os.path.relpath(p,project_dir) for p in rna_paths]
-    if cfg.get('pipeline_mode') != 'droplet':
+    if cfg['pipeline_mode'] not in DD_CHEMISTRIES:
         files += [str(cfg.get('barcode_map','00_config/Barcode_Map.csv'))]
     clone_csv = _darlin_clone_path(project_dir,cfg)
     if clone_csv is not None:
@@ -401,7 +404,7 @@ def run_processor(project_dir: Path, *,
 
     with write_lock(out_dir):
         qc_path = out_dir / 'RNA_QC_Information.csv'
-        is_droplet = 'protocol' in rna and rna['protocol'].eq('droplet').all()
+        is_droplet = 'protocol' in rna and rna['protocol'].nunique() == 1 and rna['protocol'].isin(DD_CHEMISTRIES).all()
         qc_keys = {'min_genes_per_cell', 'min_counts_per_cell'}
         if params and (not is_droplet or set(params) - qc_keys):
             raise DownstreamQCError('QC-only overrides require Droplet and cell QC thresholds; use --analyze for analysis parameters')
@@ -575,7 +578,9 @@ def run_processor(project_dir: Path, *,
             if any(file_stat_identity(path) != state for path, state in reference_states.items()):
                 raise DownstreamQCError('Human annotation reference changed during cached QC; retry from current inputs')
             if dna_project_root is not None:
-                current, _ = load_dna_qc(dna_project_root, expected_reference=inputs['rna_reference'])
+                current, current_manifest = load_dna_qc(dna_project_root, expected_reference=inputs['rna_reference'])
+                if 'cell_links' in integrated.attrs:
+                    validate_droplet_integration_links(provenance, current_manifest, rna)
                 if current.attrs['dna_provenance'] != dna.attrs['dna_provenance']:
                     raise DownstreamQCError('DNA输入在QC期间改变；本次整合未完成，请重试')
                 atomic_write_json(provenance, out_dir/'integration_summary.json')
@@ -695,7 +700,7 @@ def load_rna_matrix(project_dir: Path):
         x = anndata.read_h5ad(path)
         try:
             validate_prepared_rna(x)
-            _validate_rna_reference(x, config['RNA']['reference'])
+            _validate_rna_reference(x, config['RNA']['reference'], config['pipeline_mode'])
             validate_rna_count_matrix(x.X)
             x.X = sp.csr_matrix(x.X)
         except ValueError as exc:

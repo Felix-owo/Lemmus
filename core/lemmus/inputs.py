@@ -18,6 +18,7 @@ import yaml
 from .paths import PIPELINE_ROOT
 from .config import (
     CONFIG_TEMPLATE_YAML,
+    DD_CHEMISTRIES, MET3_MAP_URL, MET3_MAP_SHA256,
     DROPLET_WHITELIST_ROWS,
     DROPLET_WHITELIST_SHA256,
     MANIFEST_FIELDS,
@@ -234,7 +235,7 @@ def require_fastq_pairs(raw_dir: str | Path, label: str, *, allow_empty: bool=Fa
     return pairs
 
 
-def read_manifest(path: str | Path) -> tuple[list[str], list[dict[str, str]]]:
+def read_manifest(path: str | Path, *, expected_protocol: str | None = None) -> tuple[list[str], list[dict[str, str]]]:
     manifest = Path(path)
     with manifest.open(encoding='utf-8-sig', newline='') as handle:
         delimiter = '\t' if manifest.suffix.lower() in {'.tsv', '.txt'} else ','
@@ -252,6 +253,11 @@ def read_manifest(path: str | Path) -> tuple[list[str], list[dict[str, str]]]:
             if None in raw or any(value is None for value in raw.values()):
                 raise ValueError(f'sample_manifest.tsv line {line_number} field count differs from its header')
             row = {field: (raw.get(field) or '').strip() for field in fields}
+            if expected_protocol and row.get('protocol') and row['protocol'] != expected_protocol:
+                raise ValueError(
+                    f"{manifest} line {line_number}: protocol {row['protocol']!r} disagrees with "
+                    f"pipeline_mode {expected_protocol!r}; correct the manifest protocol or project config"
+                )
             for field in ('sample_id', 'rna_sample', 'darlin_sample'):
                 value = row.get(field, '')
                 if (field == 'sample_id' or value) and not SAMPLE_ID_PATTERN.fullmatch(value):
@@ -314,10 +320,13 @@ def refresh(project: Path, *, dry_run: bool=False) -> list[dict[str, str]]:
         return path if path.is_absolute() else project/path
     manifest = configured_path(config.get('sample_manifest','00_config/sample_manifest.tsv'))
     expected_inputs = {config_path:config_identity,manifest:identity(manifest)}
+    protocol = config.get('pipeline_mode')
     fieldnames = list(MANIFEST_FIELDS)
+    if protocol in DD_CHEMISTRIES:
+        fieldnames.append('protocol')
     existing: list[dict[str, str]] = []
     if expected_inputs[manifest] is not None:
-        fields, existing = read_manifest(manifest)
+        fields, existing = read_manifest(manifest, expected_protocol=protocol)
         fieldnames = list(dict.fromkeys([*fields,*fieldnames]))
     def check_inputs():
         for path, expected in expected_inputs.items():
@@ -366,6 +375,9 @@ def refresh(project: Path, *, dry_run: bool=False) -> list[dict[str, str]]:
     stale = [row['sample_id'] for row in existing if id(row) not in used]
     if stale:
         raise ValueError('Manifest contains samples absent from current RNA/DARLIN FASTQs: ' + ', '.join(stale))
+    if protocol in DD_CHEMISTRIES:
+        for row in rows:
+            row['protocol'] = protocol
     if dry_run:
         check_inputs()
         writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames, delimiter='\t', lineterminator='\n')
@@ -390,9 +402,27 @@ def manifest_refresh_main(argv: list[str] | None=None) -> int:
     return 0
 
 
-def droplet_whitelist_path() -> Path:
-    """返回固定来源的 DD-MET5 设计白名单；不依赖项目 Barcode Map。"""
-    return PIPELINE_ROOT / "resources/droplet/U3CB_methylation.txt.gz"
+def droplet_whitelist_path(protocol: str = "DD-MET5") -> Path:
+    return PIPELINE_ROOT / "resources/droplet" / DD_CHEMISTRIES[protocol].filename
+
+
+def met3_map_path() -> Path:
+    return PIPELINE_ROOT / "resources/droplet" / MET3_MAP_URL.rsplit("/", 1)[1]
+
+
+def load_met3_barcode_pairs(path: Path | None = None) -> dict[str, str]:
+    """Return the official DNA→RNA pairs. The DDV2 quantification whitelist is independent."""
+    data = (path if path is not None else met3_map_path()).read_bytes()
+    if hashlib.sha256(data).hexdigest() != MET3_MAP_SHA256:
+        raise ValueError("DD-MET3 DNA/RNA pairing table SHA256 mismatch")
+    reader = csv.reader(data.decode("ascii").splitlines())
+    if next(reader) != ["gex_cb", "m_cb"]:
+        raise ValueError("Invalid DD-MET3 pairing columns")
+    rows = list(reader)
+    pairs = {dna: rna for rna, dna in rows}
+    if len(rows) != 248832 or len(pairs) != len(rows) or len(set(pairs.values())) != len(pairs):
+        raise ValueError("Expected 248832 one-to-one DD-MET3 barcode pairs")
+    return pairs
 
 
 def barcode_map_projection(path: Path, barcode_column: str) -> tuple[tuple[str, str], ...]:
@@ -450,19 +480,31 @@ def check_cross_pipeline_alignment(pipeline_root: Path, dna_root: Path | None = 
         print('WARN: Droplet 跨 Pipeline 对齐未验证；缺少固定设计白名单: ' + ', '.join(missing)
               + '；Lemmus 白名单由 core/doctor.sh calling 准备')
     else:
-        print(f'Droplet ME5 设计白名单跨 Pipeline 一致性: PASS ({DROPLET_WHITELIST_ROWS} barcodes)')
+        print(f'DD-MET5 DNA/RNA 白名单一致：{DROPLET_WHITELIST_ROWS} barcodes')
+    ddv2 = DD_CHEMISTRIES['DD-MET3']
+    ddv2_path = pipeline_root / 'resources/droplet' / ddv2.filename
+    pair_path = pipeline_root / 'resources/droplet' / MET3_MAP_URL.rsplit('/', 1)[-1]
+    if not all(p.is_file() for p in (dna_design, ddv2_path, pair_path)):
+        print('WARN: DD-MET3 跨 Pipeline 配对未验证；请准备 DNA 设计及 Lemmus calling 资源')
+        return
+    pairs = load_met3_barcode_pairs(pair_path)
+    dna = load_droplet_whitelist(dna_design, 'DD-MET5')
+    rna = load_droplet_whitelist(ddv2_path, 'DD-MET3')
+    if pairs.keys() - dna:
+        raise ValueError('DD-MET3 配对表包含 DNA 设计外的条码')
+    print(f'DD-MET3: {len(pairs)} pairs, {sum(cb not in rna for cb in pairs.values())} RNA barcodes outside DDV2')
 
 
-def load_droplet_whitelist(path: Path) -> set[str]:
-    """核对白名单内容和唯一性，避免对大型设计表进行全量两两距离检查。"""
+def load_droplet_whitelist(path: Path, protocol: str = "DD-MET5") -> set[str]:
+    design = DD_CHEMISTRIES[protocol]
     raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != DROPLET_WHITELIST_SHA256:
-        raise ValueError("DD-MET5 design whitelist SHA256 mismatch")
-    values = gzip.decompress(raw).decode('ascii').splitlines()
+    if hashlib.sha256(raw).hexdigest() != design.whitelist_sha256:
+        raise ValueError(f"{protocol} design whitelist SHA256 mismatch")
+    values = gzip.decompress(raw).decode("ascii").splitlines()
     whitelist = set(values)
-    if (len(values) != DROPLET_WHITELIST_ROWS or len(whitelist) != len(values)
-            or any(len(x) != 17 or set(x) - set('AGT') for x in values)):
-        raise ValueError("Invalid DD-MET5 design whitelist")
+    valid = re.compile(f"[{design.barcode_alphabet}]{{17}}").fullmatch
+    if len(values) != design.whitelist_rows or len(whitelist) != len(values) or not all(map(valid, values)):
+        raise ValueError(f"Invalid {protocol} design whitelist")
     return whitelist
 
 
@@ -598,13 +640,14 @@ def write_rna_whitelist_main(argv: Sequence[str] | None = None) -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--barcode-map", type=Path)
     group.add_argument("--design-whitelist", type=Path)
+    parser.add_argument("--protocol", choices=DD_CHEMISTRIES, default="DD-MET5")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
     validate_file_outputs((args.barcode_map or args.design_whitelist,), (args.output,))
 
     if args.design_whitelist is not None:
-        values = load_droplet_whitelist(args.design_whitelist)
+        values = load_droplet_whitelist(args.design_whitelist, args.protocol)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with atomic_output(args.output) as temporary:
             temporary.write_text('\n'.join(sorted(values))+'\n')
@@ -654,9 +697,9 @@ def init_project_main(argv=None):
         print(f"WARNING: {launcher} 已存在且不是软连接，未替换。")
     print(f"项目已初始化: {project}")
     print("下一步:")
-    print("  1. 编辑 00_config/config.yaml 的 pipeline_mode（默认 cabernet，可选 droplet）及对应模块。")
+    print("  1. 编辑 00_config/config.yaml 的 pipeline_mode（cabernet、DD-MET3 或 DD-MET5）及对应模块。")
     print("     Cabernet 检查 Barcode_Map.csv；RNA-only 设 cabernet.DARLIN.enabled=false。")
-    print("     Droplet 使用 R1=CB17+UMI12、R2=cDNA；运行前用 core/doctor.sh calling 准备环境和 ME5 白名单。")
+    print("     Droplet 使用 R1=CB17+UMI12、R2=cDNA；运行前用 core/doctor.sh calling 准备对应协议的环境、RNA 白名单和 DD-MET3 配对表。")
     print("     RNA FASTQ 放入 01_raw/RNA/，targeted DARLIN FASTQ 放入 01_raw/DARLIN/。")
     print("  2. ./run_pipeline.sh --refresh-manifest")
     print("  3. ./run_pipeline.sh --dry-run")

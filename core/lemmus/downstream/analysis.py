@@ -12,6 +12,7 @@ from .config import (
     validate_analysis_params,
 )
 from .integration import (
+    validate_droplet_integration_links,
     integrate_dna_qc,
     load_dna_qc,
 )
@@ -244,13 +245,35 @@ def annotate_human(adata, markers_top30, census_params: dict, pipeline_root: Pat
     return census_result, cluster_review
 
 
-def _analysis_qc_tables(adata, stage: str):
-    return adata.obs.groupby("library", observed=True).agg(
-        n_cells=("library", "size"),
-        median_UMI=("total_counts", "median"),
-        median_supported_genes=("n_genes_supported", "median"),
-        median_mito_pct=("pct_counts_mt", "median"),
+def _analysis_qc_by_library(obs, full_qc, mask):
+    """Summarize the same raw per-cell metrics on both sides of the QC gate."""
+    # Align native QC by cell ID, preserving missing measurements across libraries.
+    native_qc = full_qc.set_index("Sample_ID").reindex(
+        index=obs.index, columns=["corrected_reads", "mapping_rate"],
     )
+    metrics = obs[["library", "total_counts", "n_genes_supported",
+                   "pct_counts_in_top_50_genes", "pct_counts_mt"]].join(native_qc).assign(
+        umi_per_gene=obs["total_counts"] / obs["n_genes_supported"].where(obs["n_genes_supported"] > 0),
+        reads_per_umi=native_qc["corrected_reads"] / obs["total_counts"].where(obs["total_counts"] > 0),
+    )
+
+    def summarize(frame):
+        return frame.groupby("library", observed=True).agg(
+            n_cells=("library", "size"),
+            median_UMI=("total_counts", "median"),
+            median_supported_genes=("n_genes_supported", "median"),
+            median_mito_pct=("pct_counts_mt", "median"),
+            median_umi_per_gene=("umi_per_gene", "median"),
+            mean_corrected_reads=("corrected_reads", "mean"),
+            median_reads_per_umi=("reads_per_umi", "median"),
+            median_mapping_rate=("mapping_rate", "median"),
+            median_top50_pct=("pct_counts_in_top_50_genes", "median"),
+        )
+
+    before = summarize(metrics)
+    after = summarize(metrics.loc[mask]).reindex(before.index)
+    after["n_cells"] = after["n_cells"].fillna(0).astype(int)
+    return before, after
 
 
 def _expression_support_audit(adata):
@@ -329,12 +352,11 @@ def run_analysis(
         # 聚类只消费通过QC的子集；正式H5AD仍保留全部细胞和原始计数。
         stage_started = perf_counter()
         print("INFO: 聚类开始；QC过滤、标准化、降维和marker计算", flush=True)
-        pre_qc = _analysis_qc_tables(adata, "pre")
         mask = cell_qc_mask(adata.obs, params)
+        pre_qc, post_qc = _analysis_qc_by_library(adata.obs, full, mask)
         atomic_write_csv(cell_qc_metrics_table(adata.obs, mask), out_dir / "RNA_cell_qc_metrics.csv")
         adata_full = adata.copy()  # complete-cell snapshot (raw counts) for publication
         adata = adata[mask].copy()
-        post_qc = _analysis_qc_tables(adata, "post")
         print(f"INFO: QC 通过：{adata.n_obs}/{int(pre_qc['n_cells'].sum())} 个细胞；原始基因数：{adata.n_vars:,}", flush=True)
         normalize_log_hvg(adata, params)
         cluster_and_embed(adata, params)
@@ -344,8 +366,10 @@ def run_analysis(
 
         expression_support_audit = _expression_support_audit(adata)
         atomic_write_csv(expression_support_audit, out_dir / "RNA_expression_support_audit.csv", index=True)
-        atomic_write_csv(pre_qc, out_dir / "RNA_pre_qc_by_library.csv", index=True)
-        atomic_write_csv(post_qc, out_dir / "RNA_post_qc_by_library.csv", index=True)
+        pre_qc_path = out_dir / "RNA_pre_qc_by_library.csv"
+        post_qc_path = out_dir / "RNA_post_qc_by_library.csv"
+        atomic_write_csv(pre_qc, pre_qc_path, index=True)
+        atomic_write_csv(post_qc, post_qc_path, index=True)
 
         cluster_by_library = pd.crosstab(adata.obs["leiden"], adata.obs["library"])
 
@@ -436,7 +460,7 @@ def run_analysis(
                 versions[package] = importlib.metadata.version(package)
             except importlib.metadata.PackageNotFoundError:
                 versions[package] = None
-        qc_artifacts = [out_dir / "RNA_QC_Information.csv", out_dir / "RNA_cell_qc_metrics.csv",
+        qc_artifacts = [out_dir / "RNA_QC_Information.csv", out_dir / "RNA_cell_qc_metrics.csv", pre_qc_path, post_qc_path,
                         annotated_h5ad, markers_path, review_path, *notebook_reports, tissue_summary_path]
         if integrated_path is not None:
             qc_artifacts.append(integrated_path)
@@ -462,7 +486,9 @@ def run_analysis(
         if _qc_snapshot_id(project_dir) != snapshot_id:
             raise AnalysisError('RNA输入在分析期间改变；本次输出未完成，请重试')
         if dna_project_root is not None:
-            current, _ = load_dna_qc(Path(dna_project_root), expected_reference=inputs['rna_reference'])
+            current, current_manifest = load_dna_qc(Path(dna_project_root), expected_reference=inputs['rna_reference'])
+            if 'cell_links' in integrated.attrs:
+                validate_droplet_integration_links(inputs['dna'], current_manifest, full)
             if current.attrs['dna_provenance'] != dna_qc.attrs['dna_provenance']:
                 raise AnalysisError('DNA输入在分析期间改变；本次整合未完成，请重试')
         if any(file_stat_identity(path) != state for path, state in reference_states.items()):

@@ -37,7 +37,7 @@ usage() {
 作为 Snakemake controller，并使用 Slurm executor 提交 rule jobs。
 
 初始化: run_pipeline.sh --init-project
-编辑 config.yaml 的 pipeline_mode 选择 cabernet（默认）或 droplet。
+编辑 config.yaml 的 pipeline_mode 选择 cabernet（默认）、DD-MET3 或 DD-MET5。
 TXT
 }
 
@@ -98,7 +98,7 @@ export PATH="$RULE_ENV/bin:$RULE_ENV/lib/jvm/bin:$CONTROL_ENV/bin:$PATH"
 PLATFORM="$(uname -s)"
 # Keep this array nonempty: macOS Bash 3.2 treats empty arrays as unset under -u.
 LOCAL_ARGS=(--executor local --cores "$RNA_CORES")
-if [[ "$PIPELINE_MODE" == droplet ]]; then
+if [[ "$PIPELINE_MODE" == DD-MET[35] ]]; then
   if [[ "$PLATFORM" == Darwin ]]; then
     if ((RNA_MEM_MB < DROPLET_PREPROCESS_MEM_MB)); then
       echo "ERROR: macOS Droplet RNA.mem_mb=$RNA_MEM_MB is below the fixed preprocessing request of $DROPLET_PREPROCESS_MEM_MB" >&2
@@ -106,7 +106,7 @@ if [[ "$PIPELINE_MODE" == droplet ]]; then
     fi
     LOCAL_ARGS+=(--resources "mem_mb=$RNA_MEM_MB")
   fi
-  rna_darlin_check_calling_env || { echo "ERROR: DD-MET5 requires core/doctor.sh calling" >&2; exit 127; }
+  rna_darlin_check_calling_env || { echo "ERROR: $PIPELINE_MODE requires core/doctor.sh calling" >&2; exit 127; }
 fi
 
 rna_darlin_native_quantifier check || { echo "ERROR: RNA quantifier requires login-node preparation: bash core/doctor.sh conda" >&2; exit 127; }

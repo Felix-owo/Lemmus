@@ -1,5 +1,6 @@
 """Lemmus：持久科学指标与 MultiQC 展示。"""
 from __future__ import annotations
+from .config import DD_CHEMISTRIES
 from .config import DARLIN_SOURCE_CONTRACT
 from .io import atomic_output, read_delimited_frame
 
@@ -122,7 +123,7 @@ def build_multiqc_custom_content(
             for key, value in _flatten_json_scalars(quantification, 'rna_quantification').items():
                 if isinstance(value, (int, float, bool, str, np.number)):
                     row[key] = value.item() if isinstance(value, np.generic) else value
-            if provenance.get('protocol') == 'droplet':
+            if provenance.get('protocol') in DD_CHEMISTRIES:
                 for section in ('calling', 'preprocessing', 'barcode_correction'):
                     for key, value in _flatten_json_scalars(provenance.get(section, {}), section).items():
                         if isinstance(value, (int, float, bool, np.number)):
@@ -216,7 +217,7 @@ def build_multiqc_custom_content(
             if sample_manifest is None or barcode_map is None:
                 raise ValueError('RNA/DARLIN alignment requires the project manifest and Barcode_Map')
             validate_barcode_map_provenance(clone_df,barcode_map)
-            _, libraries = read_manifest(sample_manifest)
+            _, libraries = read_manifest(sample_manifest, expected_protocol="cabernet")
             rna_libraries = {row['sample_id'] for row in libraries if row['rna_sample']}
             if set(samples) != rna_libraries:
                 raise ValueError('RNA report libraries disagree with the project manifest')

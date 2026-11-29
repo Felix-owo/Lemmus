@@ -10,10 +10,10 @@ import sys
 import tempfile
 from pathlib import Path
 from .paths import PIPELINE_ROOT
-from .config import DROPLET_WHITELIST_URL, read_config_mapping
+from .config import DD_CHEMISTRIES, MET3_MAP_URL, read_config_mapping
 from .inputs import (
     check_cross_pipeline_alignment,
-    droplet_whitelist_path,
+    droplet_whitelist_path, load_met3_barcode_pairs, met3_map_path,
     init_project_main,
     load_droplet_whitelist,
     manifest_refresh_main,
@@ -39,18 +39,23 @@ def prepare_droplet_whitelist_main(argv=None):
     """下载并校验固定版本的设计白名单，仅供 Doctor 构建调用。"""
     import urllib.request
     parser = argparse.ArgumentParser()
-    parser.parse_args(argv)
-    path = droplet_whitelist_path()
-    if path.exists():
-        load_droplet_whitelist(path)
-        return 0
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.whitelist.', dir=path.parent) as tmp:
-        candidate = Path(tmp) / path.name
-        with urllib.request.urlopen(DROPLET_WHITELIST_URL, timeout=120) as response:
-            candidate.write_bytes(response.read())
-        load_droplet_whitelist(candidate)
-        os.replace(candidate, path)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    from functools import partial
+    resources = [(droplet_whitelist_path(name), design.whitelist_url,
+                  partial(load_droplet_whitelist, protocol=name)) for name, design in DD_CHEMISTRIES.items()]
+    resources.append((met3_map_path(), MET3_MAP_URL, load_met3_barcode_pairs))
+    for path, url, validate in resources:
+        if args.check or path.exists():
+            validate(path)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.whitelist.', dir=path.parent) as tmp:
+            candidate = Path(tmp) / path.name
+            with urllib.request.urlopen(url, timeout=120) as response:
+                candidate.write_bytes(response.read())
+            validate(candidate)
+            os.replace(candidate, path)
     return 0
 
 
@@ -189,7 +194,7 @@ def _check_environment_packages(prefix: Path, role: str, expected_subdir: str, s
         "snakemake-executor-plugin-slurm", "pip", "pysam", "cutadapt", "multiqc", "awscli",
         "leidenalg", "umi_tools",
     )}
-    python_distributions.update({"matplotlib-base": "matplotlib", "python-igraph": "igraph"})
+    python_distributions.update({"matplotlib-base": "matplotlib", "python-igraph": "igraph", "pytorch": "torch"})
     def distribution_for(name):
         candidates = list(Distribution.discover(name=name, path=[str(site)]))
         if len(candidates) != 1:
@@ -201,6 +206,10 @@ def _check_environment_packages(prefix: Path, role: str, expected_subdir: str, s
             raise ValueError(f"{role}: Python distribution identity mismatch for {name}")
         return distribution
     for dependency in section["dependencies"]:
+        if isinstance(dependency, dict) and "osx-arm64" in dependency:
+            if expected_subdir != "osx-arm64":
+                continue
+            dependency = dependency["osx-arm64"]
         if isinstance(dependency, str):
             spec = MatchSpec(dependency)
             record = records.get(spec.name)

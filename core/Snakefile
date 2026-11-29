@@ -17,7 +17,7 @@ from lemmus.inputs import load_barcode_config
 from lemmus.paths import project_results_root
 from lemmus.config import validate_config,select_config,read_config_mapping
 from lemmus.inputs import map_fastq_pairs_to_manifest, read_manifest, require_fastq_pairs, darlin_source_roles
-from lemmus.config import DROPLET_PREPROCESS_MEM_MB, PROTOCOLS,get_protocol
+from lemmus.config import DD_CHEMISTRIES, DROPLET_PREPROCESS_MEM_MB, PROTOCOLS,get_protocol
 from lemmus.inputs import droplet_whitelist_path
 from lemmus.native import managed_quantifier_path
 from lemmus.io import sha256_file
@@ -61,7 +61,7 @@ if config.get("schema_version") != RNA_DARLIN_SCHEMA_VERSION:
         "RNA/DARLIN config does not use this release schema "
         f"(expected schema_version={RNA_DARLIN_SCHEMA_VERSION})"
     )
-CONFIGURED_PIPELINE_MODE = str(config.get("pipeline_mode", "")).strip().lower()
+CONFIGURED_PIPELINE_MODE = str(config.get("pipeline_mode", "")).strip()
 REGISTERED_PROTOCOLS = set(PROTOCOLS)
 if CONFIGURED_PIPELINE_MODE not in REGISTERED_PROTOCOLS:
     raise ValueError("RNA/DARLIN config must explicitly define pipeline_mode")
@@ -129,7 +129,7 @@ if PIPELINE_MODE != CONFIGURED_PIPELINE_MODE:
         f"({PIPELINE_MODE!r} != {CONFIGURED_PIPELINE_MODE!r})"
     )
 
-IS_DROPLET = PIPELINE_MODE == "droplet"
+IS_DROPLET = PIPELINE_MODE in DD_CHEMISTRIES
 CALLING_ENV = (PIPELINE_ROOT / "conda/calling").resolve()
 PROTOCOL = get_protocol(PIPELINE_MODE)
 RNA_BARCODE_MATE = PROTOCOL.barcode_mate
@@ -159,7 +159,7 @@ RNA_MIN_READS = int(RNA_CONFIG.get("min_reads", 1 if IS_DROPLET else 10))
 RNA_RESOLUTION = str(RNA_CONFIG.get("resolution", PRODUCTION_RNA_RESOLUTION)).strip()
 if RNA_RESOLUTION != PRODUCTION_RNA_RESOLUTION:
     raise ValueError("RNA.resolution must be parsimony-gene")
-RNA_EXPECTED_ORI = str(RNA_CONFIG.get("expected_orientation", "rc" if IS_DROPLET else "both")).strip()
+RNA_EXPECTED_ORI = str(RNA_CONFIG.get("expected_orientation", DD_CHEMISTRIES[PIPELINE_MODE].orientation if IS_DROPLET else "both")).strip()
 if RNA_EXPECTED_ORI not in {"fw", "rc", "both"}:
     raise ValueError("RNA.expected_orientation must be fw, rc, or both")
 DOUBLE_CELL_CONFIG = QC_CONFIG.get("double_cell", {}) or {}
@@ -204,14 +204,14 @@ def resolve_barcode_map_path():
 
 
 SAMPLE_MANIFEST_PATH = resolve_sample_manifest_path()
-_, SAMPLE_MANIFEST = read_manifest(SAMPLE_MANIFEST_PATH)
+_, SAMPLE_MANIFEST = read_manifest(SAMPLE_MANIFEST_PATH, expected_protocol=PIPELINE_MODE)
 if not SAMPLE_MANIFEST:
     raise ValueError(f"Sample manifest contains no sample rows: {SAMPLE_MANIFEST_PATH}")
 BARCODE_MAP = None if IS_DROPLET else resolve_barcode_map_path()
 RNA_BARCODE_CONFIG = None if IS_DROPLET else load_barcode_config(BARCODE_MAP, require_rna=True)
 RNA_BARCODE_LENGTH = 17 if IS_DROPLET else RNA_BARCODE_CONFIG.rna_audit.lengths[0]
 RNA_UMI_LENGTH = 12 if IS_DROPLET else 8
-WHITELIST_SOURCE = droplet_whitelist_path() if IS_DROPLET else BARCODE_MAP
+WHITELIST_SOURCE = droplet_whitelist_path(PIPELINE_MODE) if IS_DROPLET else BARCODE_MAP
 
 
 def require_sample_id(row):
@@ -424,7 +424,7 @@ rule write_rna_whitelist:
     log:
         str(LOGS_ROOT / "barcode_config" / "write_rna_whitelist.log")
     params:
-        source_flag="--design-whitelist" if IS_DROPLET else "--barcode-map",
+        source_flag=f"--protocol {PIPELINE_MODE} --design-whitelist" if IS_DROPLET else "--barcode-map",
         source_sha256=INPUT_SOURCE_SHA256
     shell:
         """
@@ -446,7 +446,7 @@ def rna_geometry():
 
 
 rule preprocess_droplet_rna:
-    """按官方 DD-MET5 次序修剪 R2，保留 R1 条码和 UMI，核对配对守恒。"""
+    """按所选 DD 协议的官方次序修剪 R2，保留 R1 条码和 UMI，核对配对守恒。"""
     input:
         r1=fastq_r1,
         r2=fastq_r2
@@ -461,12 +461,13 @@ rule preprocess_droplet_rna:
         mem_mb=DROPLET_PREPROCESS_MEM_MB,
         runtime=RNA_RUNTIME_MIN
     params:
+        protocol=PIPELINE_MODE,
         python=str(CALLING_ENV / "bin/python"),
         source_sha256=DROPLET_PREPROCESS_SOURCE_SHA256
     shell:
         """
         mkdir -p "$(dirname {log:q})"
-        {params.python:q} -m lemmus preprocess-droplet-rna \
+        {params.python:q} -m lemmus preprocess-droplet-rna --protocol {params.protocol:q} \
           --r1 {input.r1:q} --r2 {input.r2:q} \
           --output-r1 {output.r1:q} --output-r2 {output.r2:q} --qc {output.qc:q} --threads {threads} > {log:q} 2>&1
         """
@@ -583,6 +584,7 @@ rule prepare_rna_counts:
     """保存45S技术计数，并为调用及下游发布纯生物gene矩阵。"""
     input:
         h5ad=rules.export_rna_counts.output.h5ad,
+        whitelist=rules.write_rna_whitelist.output.whitelist if IS_DROPLET else [],
         quant_json=rules.simpleaf_quant.output.quant_json,
         competitor=str(SIMPLEAF_REFERENCE / "ref" / "rrna_competitor.json")
     output:
@@ -594,11 +596,13 @@ rule prepare_rna_counts:
         runtime=30
     params:
         reference=str(REFERENCE_DIR),
+        protocol=PIPELINE_MODE,
+        permit_args=lambda wc, input: shell_args(["--quant-whitelist", input.whitelist]) if IS_DROPLET else "",
         species=REFERENCE_SPECIES,
         source_sha256=RNA_SOURCE_SHA256
     shell:
         """
-        python -m lemmus prepare-rna-counts \
+        python -m lemmus prepare-rna-counts --protocol {params.protocol:q} {params.permit_args} \
           --input {input.h5ad:q} --quant-json {input.quant_json:q} \
           --reference {params.reference:q} --species {params.species:q} \
           --output {output.h5ad:q} > {log:q} 2>&1
@@ -622,13 +626,14 @@ rule call_droplet_rna:
         mem_mb=RNA_MEM_MB,
         runtime=RNA_RUNTIME_MIN
     params:
+        protocol=PIPELINE_MODE,
         rscript=str(CALLING_ENV / "bin/Rscript"),
         calling_contract=RNA_CALLING_CONTRACT,
         source_sha256=RNA_SOURCE_SHA256
     shell:
         """
         mkdir -p "$(dirname {log:q})"
-        python -m lemmus call-droplet-rna \
+        python -m lemmus call-droplet-rna --protocol {params.protocol:q} \
           --input {input.quants:q} --calls {output.calls:q} --qc {output.qc:q} \
           --rscript {params.rscript:q} > {log:q} 2>&1
         """
@@ -637,7 +642,7 @@ rule call_droplet_rna:
 def finalize_protocol_args(wildcards):
     if IS_DROPLET:
         folder = DROPLET_DIR / wildcards.sample
-        return shell_args(["--protocol", "droplet", "--calls", folder / "calling.tsv",
+        return shell_args(["--protocol", PIPELINE_MODE, "--calls", folder / "calling.tsv",
                            "--calling-qc", folder / "calling.json", "--preprocess-qc", folder / "preprocess.json",
                            "--permit-qc", QUANT_DIR / wildcards.sample / "af_quant/generate_permit_list.json",
                            "--map-info", QUANT_DIR / wildcards.sample / "af_map/map_info.json"])
@@ -1074,7 +1079,7 @@ if DARLIN_ENABLED:
 
 def resolve_read_fate_protocol():
     declared = {
-        str(value).strip().lower()
+        str(value).strip()
         for value in [
             config.get("pipeline_mode", ""),
             *[row.get("protocol", "") for row in SAMPLE_MANIFEST],

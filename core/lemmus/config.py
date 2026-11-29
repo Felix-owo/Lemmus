@@ -76,20 +76,22 @@ def load_config(path: str | Path) -> dict[str, Any]:
 def select_config(payload: dict[str, Any]) -> dict[str, Any]:
     """Return the active protocol's settings without modifying the document.
 
-    Both modules may be displayed in one config. Existing flat schema-2
+    All three modules may be displayed in one config. Existing flat schema-2
     documents keep their meaning; mixing flat and modular settings is rejected.
     """
     import copy
     if not isinstance(payload, dict):
         raise ConfigError('Project config root must be a mapping')
-    modules = {'cabernet', 'droplet'}
+    modules = set(PROTOCOLS)
+    if payload.get('pipeline_mode') == 'droplet' or 'droplet' in payload:
+        raise ConfigError('Update pipeline_mode and the droplet module in config.yaml to DD-MET5 or DD-MET3 using the current template')
     if not modules.intersection(payload):
         return copy.deepcopy(payload)
     mode = payload.get('pipeline_mode')
     if mode not in modules:
-        raise ConfigError('pipeline_mode must be cabernet or droplet')
+        raise ConfigError('pipeline_mode must be cabernet, DD-MET3 or DD-MET5')
     if not modules.issubset(payload) or any(not isinstance(payload[m], dict) for m in modules):
-        raise ConfigError('Modular config requires both cabernet and droplet mappings')
+        raise ConfigError('Modular config requires cabernet, DD-MET3 and DD-MET5 mappings')
     settings = {'RNA', 'DARLIN', 'QC', 'barcode_map'}
     if settings.intersection(payload):
         raise ConfigError('Do not mix top-level RNA/DARLIN/QC/barcode_map with protocol modules')
@@ -99,28 +101,28 @@ def select_config(payload: dict[str, Any]) -> dict[str, Any]:
     active = copy.deepcopy({**common, **payload[mode]})
     if not isinstance(active.get('RNA'), dict):
         raise ConfigError(f'{mode}.RNA must be a mapping')
-    fixed_rna = {'resolution'} | ({'min_reads', 'expected_orientation'} if mode == 'droplet' else set())
+    fixed_rna = {'resolution'} | ({'min_reads', 'expected_orientation'} if mode in DD_CHEMISTRIES else set())
     if fixed_rna.intersection(active['RNA']):
         raise ConfigError(f'{mode}.RNA contains fixed settings: {sorted(fixed_rna.intersection(active["RNA"]))}')
-    if mode == 'droplet' and {'DARLIN', 'QC', 'barcode_map'}.intersection(payload[mode]):
-        raise ConfigError('droplet only accepts tunable RNA settings; DARLIN/QC/barcode_map are not configurable')
+    if mode in DD_CHEMISTRIES and {'DARLIN', 'QC', 'barcode_map'}.intersection(payload[mode]):
+        raise ConfigError(f'{mode} only accepts tunable RNA settings; DARLIN/QC/barcode_map are not configurable')
     # 固定科学策略只进入有效配置，不作为用户可调叶子展示。
     active['RNA']['resolution'] = RNA_RESOLUTION
-    if mode == 'droplet':
-        active['RNA'].update(min_reads=1, expected_orientation='rc')
+    if mode in DD_CHEMISTRIES:
+        active['RNA'].update(min_reads=1, expected_orientation=DD_CHEMISTRIES[mode].orientation)
         active['DARLIN'] = {'enabled': False}
         active['QC'] = {'read_fate': {'enabled': False}}
     return active
 
 
 def config_document_schema() -> dict[str, Any]:
-    """Schema for a single document displaying both protocol modules."""
+    """Schema for a single document displaying all protocol modules."""
     import copy
     active = yaml.safe_load(CONFIG_SCHEMA_YAML)
     module_keys = ('RNA', 'DARLIN', 'QC', 'barcode_map')
     common_keys = ('schema_version', 'pipeline_mode', 'raw_data_dir', 'sample_manifest', 'paths', 'slurm')
     properties = {key: copy.deepcopy(active['properties'][key]) for key in common_keys}
-    for mode in ('cabernet', 'droplet'):
+    for mode in PROTOCOLS:
         keys = module_keys if mode == 'cabernet' else ('RNA',)
         properties[mode] = {
             'type': 'object', 'additionalProperties': False,
@@ -129,11 +131,11 @@ def config_document_schema() -> dict[str, Any]:
         }
         rna_properties = properties[mode]['properties']['RNA']['properties']
         del rna_properties['resolution']
-        if mode == 'droplet':
+        if mode in DD_CHEMISTRIES:
             del rna_properties['min_reads']
             del rna_properties['expected_orientation']
     return {'type': 'object', 'additionalProperties': False,
-            'required': [*common_keys, 'cabernet', 'droplet'], 'properties': properties}
+            'required': [*common_keys, *PROTOCOLS], 'properties': properties}
 
 
 def _positive_int(value: object, label: str) -> int:
@@ -149,7 +151,7 @@ def _positive_int(value: object, label: str) -> int:
 
 
 def validate_config(payload: dict[str, Any]) -> None:
-    if {'cabernet', 'droplet'}.intersection(payload):
+    if set(PROTOCOLS).intersection(payload) or 'droplet' in payload or payload.get('pipeline_mode') == 'droplet':
         import jsonschema
         # Reject mixed layouts before resolving either module.
         select_config(payload)
@@ -158,7 +160,7 @@ def validate_config(payload: dict[str, Any]) -> None:
         except jsonschema.ValidationError as exc:
             location = '.'.join(str(part) for part in exc.absolute_path) or '<root>'
             raise ConfigError(f'config schema validation failed at {location}: {exc.message}') from exc
-        for mode in ('cabernet', 'droplet'):
+        for mode in PROTOCOLS:
             try:
                 validate_config(select_config({**payload, 'pipeline_mode': mode}))
             except ConfigError as exc:
@@ -166,7 +168,7 @@ def validate_config(payload: dict[str, Any]) -> None:
         return
     if payload.get('schema_version') != CONFIG_SCHEMA_VERSION:
         raise ConfigError(f"schema_version must be {CONFIG_SCHEMA_VERSION}; found {payload.get('schema_version')!r}")
-    protocol = str(payload.get('pipeline_mode', '')).strip().lower()
+    protocol = str(payload.get('pipeline_mode', '')).strip()
     if protocol not in PROTOCOLS:
         raise ConfigError(f'pipeline_mode must be one of {sorted(PROTOCOLS)}')
     rna = payload.get('RNA')
@@ -185,14 +187,14 @@ def validate_config(payload: dict[str, Any]) -> None:
     _positive_int(slurm.get('local_cores'), 'slurm.local_cores')
     if not isinstance(darlin.get('enabled'), bool):
         raise ConfigError('DARLIN.enabled must be a boolean')
-    if protocol == 'droplet':
+    if protocol in DD_CHEMISTRIES:
         if darlin['enabled'] or darlin.get('include_rna_fastq', False):
-            raise ConfigError('DD-MET5 RNA requires DARLIN.enabled=false and no RNA DARLIN rescue')
-        for key, expected in (('min_reads', 1), ('expected_orientation', 'rc')):
+            raise ConfigError('DD RNA requires DARLIN.enabled=false and no RNA DARLIN rescue')
+        for key, expected in (('min_reads', 1), ('expected_orientation', DD_CHEMISTRIES[protocol].orientation)):
             if key in rna and rna[key] != expected:
-                raise ConfigError(f'DD-MET5 RNA requires RNA.{key}={expected}')
+                raise ConfigError(f'DD RNA requires RNA.{key}={expected}')
         if payload.get('barcode_map') is not None:
-            raise ConfigError('Droplet uses the pinned ME5 design whitelist; remove barcode_map')
+            raise ConfigError('Droplet uses the chemistry-specific design whitelist; remove barcode_map')
         if payload.get('QC', {}).get('read_fate', {}).get('enabled', False):
             raise ConfigError('Droplet read accounting is provided by preprocessing and native quantification QC')
     # JSON Schema 是项目配置唯一完整结构 gate；与上述跨字段语义检查共享同一加载链。
@@ -229,18 +231,18 @@ class Protocol:
 
 
 PROTOCOLS = {'cabernet': Protocol('cabernet', 'R2', 'R1', True, True),
-             'droplet': Protocol('droplet', 'R1', 'R2', True, False)}
+             **{name: Protocol(name, 'R1', 'R2', True, False) for name in ('DD-MET3', 'DD-MET5')}}
 
 
 def get_protocol(name: str) -> Protocol:
-    normalized = str(name).strip().lower()
+    normalized = str(name).strip()
     try:
         return PROTOCOLS[normalized]
     except KeyError as exc:
         raise ValueError(f'Unsupported RNA/DARLIN protocol: {name!r}') from exc
 
 
-DROPLET_SOURCE_COMMIT = "69ba000a7df409c88d813eae2b3457643763ec28"
+DROPLET_SOURCE_COMMIT = "f67b12cb6acdc20e34d7f861e600a480ebfd401e"
 
 
 DROPLET_WHITELIST_SHA256 = "67981bee6acda8db275257a54e727d1e0a0bf4b884c10d8e761d04eaa9b53588"
@@ -263,13 +265,41 @@ DROPLET_R2_ADAPTERS = (
 )
 
 
+@dataclass(frozen=True)
+class RnaChemistry:
+    orientation: str
+    adapters: tuple
+    whitelist_url: str
+    whitelist_sha256: str
+    permit_sha256: str
+    whitelist_rows: int
+    barcode_alphabet: str
+
+    @property
+    def filename(self) -> str:
+        return self.whitelist_url.rsplit("/", 1)[1]
+
+
+_SEEKSOUL_ROOT = f"https://raw.githubusercontent.com/seekgene/SeekSoulMethyl/{DROPLET_SOURCE_COMMIT}"
+MET3_MAP_URL = f"{_SEEKSOUL_ROOT}/nf/bin/barcodes/DD-M_bUCB3_whitelist.csv"
+MET3_MAP_SHA256 = "8fd7752f61edbe91cf4f35eacc8b20594a9a0dd0c6c2968d32ca7a7457c24356"
+DD_CHEMISTRIES = {
+    "DD-MET3": RnaChemistry("fw", DROPLET_R2_ADAPTERS[:3],
+        f"{_SEEKSOUL_ROOT}/dependence/seeksoultools/utils/barcode/P3CBGB/P3CB.barcode.txt.gz",
+        "9046b2076e504bcddc30c100c55c230d2a2de3b1cd3160fe7db8680a5ffe18e4",
+        "0530361e2326761f49d1b5585e08803e06977eece92ce4737a1ce1e200053551", 1474560, "ACGT"),
+    "DD-MET5": RnaChemistry("rc", DROPLET_R2_ADAPTERS, DROPLET_WHITELIST_URL,
+        DROPLET_WHITELIST_SHA256, "ba3673a8c9fd76900731693ed99498cd8f48d07e1879f85d74c1ae62997caee3", DROPLET_WHITELIST_ROWS, "AGT"),
+}
+
+
 DEFAULT_EXTRACTION = {'min_reads_per_allele_group': 1, 'seq_5prime_max_edits': 1, 'seq_3prime_upper_n': 15, 'seq_3prime_max_mismatches': 1, 'min_cell_read_fraction': 0.8, 'read_cutoff': 3, 'rna_rescue_read_cutoff': 1, 'rna_novel_min_reads': 2, 'rna_novel_min_umis': 2, 'rna_catalog_max_edits': 0, 'rna_catalog_min_partial_length': 40, 'chunk_size': 100000}
 
 
 DEFAULT_QC = {'min_read_count': 3, 'min_umi_count': 1, 'require_edited_barcode': True, 'require_3prime_detected': True, 'max_3prime_mismatches': 1, 'allow_read_end_rescue': False, 'min_read_end_read_count': 20, 'min_read_end_umi_count': 3, 'min_read_end_cell_read_fraction': 1.0, 'min_read_end_barcode_length': 250, 'max_ambiguous_bases': 0, 'max_barcode_complexity': 6, 'max_reference_sample_count': 4, 'require_reference_evidence': True}
 
 
-CONFIG_TEMPLATE_YAML = r"""# Lemmus project configuration: two protocol modules in one file.
+CONFIG_TEMPLATE_YAML = r"""# Lemmus project configuration: three protocol modules in one file.
 # Only the module selected by pipeline_mode supplies RNA/DARLIN/QC settings.
 # rc is a mapping orientation, not a protocol selector.
 schema_version: 2
@@ -336,9 +366,17 @@ cabernet:
       enabled: false
 
 
-# ===== DD-MET5 Droplet: R1=CB17+UMI12; R2=cDNA =====
-# Only active when pipeline_mode: droplet. Official ME5 whitelist; no plate map.
-droplet:  # 对应 Alopex analysis.protocol: droplet；共享 ME5 设计，DNA/RNA 独立调用细胞，下游用 DNA sealed manifest 的可选 rna_sample 关联
+# DD-MET3 uses the DDV2 3′ RNA design and paired DNA/RNA barcodes.
+DD-MET3:
+  RNA:
+    reference: hg38
+    cores: 16
+    # quant_threads: 16  # Optional explicit quant budget; default = cores, 2..cores.
+    mem_mb: 49152
+    runtime: 720
+
+# DD-MET5 uses the 5′ RNA design and shared DNA/RNA barcodes.
+DD-MET5:
   RNA:
     reference: hg38
     cores: 16
@@ -360,7 +398,7 @@ allOf:
       required: [barcode_map]
 properties:
   schema_version: {const: 2}
-  pipeline_mode: {enum: [cabernet, droplet]}
+  pipeline_mode: {enum: [cabernet, DD-MET3, DD-MET5]}
   raw_data_dir: {type: string, minLength: 1}
   sample_manifest: {type: string, minLength: 1}
   barcode_map: {type: string, minLength: 1}

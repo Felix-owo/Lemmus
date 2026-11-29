@@ -27,6 +27,7 @@ from .integration import (
 )
 from ..io import project_temporary_parent
 from ..inputs import read_manifest
+from ..config import DD_CHEMISTRIES
 from .io import (
     write_lock,
     read_verified_qc_csv,
@@ -104,12 +105,15 @@ def _droplet_rna_libraries(rna_root: Path) -> pd.DataFrame:
     from lemmus.config import load_config
 
     config = load_config(rna_root / '00_config/config.yaml')
-    if config.get('pipeline_mode') != 'droplet':
+    if config['pipeline_mode'] not in DD_CHEMISTRIES:
         raise DownstreamQCError('此入口只接受 Droplet RNA 项目')
     manifest_path = Path(config.get('sample_manifest', '00_config/sample_manifest.tsv')).expanduser()
-    fields, rows = read_manifest(rna_root / manifest_path)
+    try:
+        fields, rows = read_manifest(rna_root / manifest_path, expected_protocol=config['pipeline_mode'])
+    except ValueError as exc:
+        raise DownstreamQCError(f'Invalid RNA manifest: {exc}') from exc
     manifest = pd.DataFrame(rows, columns=fields)
-    return manifest.loc[manifest.rna_sample.ne(''), ['sample_id', 'rna_sample']]
+    return manifest.loc[manifest.rna_sample.ne(''), ['sample_id', 'rna_sample']].assign(protocol=config['pipeline_mode'])
 
 
 def run_droplet_qc_integration(rna_project_root, dna_project_root, *, expected_doublet_rate=0.05, random_state=0,
@@ -127,10 +131,10 @@ def run_droplet_qc_integration(rna_project_root, dna_project_root, *, expected_d
     snapshot = _qc_snapshot_id(rna_root)
     selected = _droplet_rna_libraries(rna_root)
     full, rna_inputs = build_rna_qc_table(rna_root)
-    if 'protocol' not in full or not full.protocol.eq('droplet').all():
+    if 'protocol' not in full or set(full.protocol) != set(selected.protocol):
         raise DownstreamQCError('RNA.h5ad 必须包含 finalized Droplet 身份')
-    observed = full[['sample_id', 'rna_sample']].drop_duplicates()
-    if (any(selected[c].duplicated().any() for c in selected)
+    observed = full[['sample_id', 'rna_sample', 'protocol']].drop_duplicates()
+    if (any(selected[c].duplicated().any() for c in ('sample_id', 'rna_sample'))
             or set(map(tuple, selected.to_numpy())) != set(map(tuple, observed.to_numpy()))):
         raise DownstreamQCError(
             f'RNA finalized 文库与项目 manifest 不一致：manifest={selected.to_dict("records")}；'
@@ -182,7 +186,8 @@ def run_droplet_qc_integration(rna_project_root, dna_project_root, *, expected_d
     def check_inputs(message):
         if _qc_snapshot_id(rna_root) != snapshot:
             raise DownstreamQCError(message)
-        current, _ = load_dna_qc(dna_root, expected_reference=rna_inputs['rna_reference'])
+        current, current_manifest = load_dna_qc(dna_root, expected_reference=rna_inputs['rna_reference'])
+        validate_droplet_integration_links(provenance, current_manifest, _droplet_rna_libraries(rna_root))
         if current.attrs['dna_provenance'] != provenance['dna']:
             raise DownstreamQCError(message)
 
@@ -368,7 +373,7 @@ def run_dna_doublet_analysis(result_dir, dna_project_root, *, expected_doublet_r
         raise DownstreamQCError('RNA doublet 对应表已改变')
     versions = {name: importlib.metadata.version(name) for name in
                 ('ALLCools', 'numpy', 'pandas', 'scikit-learn', 'pynndescent', 'numba')}
-    provenance = dict(dna=integration['dna'], counts=identity,
+    provenance = dict(dna=integration['dna'], library_map=integration['library_map'], counts=identity,
                       integration_summary_sha256=hashlib.sha256(marker_bytes).hexdigest(),
                       integration_dir=str(parent), method='ALLCools.clustering.doublets.MethylScrublet',
                       bin_size=1000000, chromosomes='chr1-chr22 numeric autosomes present in reference',
@@ -386,7 +391,8 @@ def run_dna_doublet_analysis(result_dir, dna_project_root, *, expected_doublet_r
                 or _qc_snapshot_id(rna_root) != integration['rna_qc_snapshot_id']
                 or sha256_file(ledger_path) != integration['qc_artifacts']['DNA_RNA_cell_links.csv']):
             raise DownstreamQCError('DNA doublet 输入在分析期间改变，拒绝发布或复用')
-        current, _ = load_dna_qc(dna_root)
+        current, current_manifest = load_dna_qc(dna_root)
+        validate_droplet_integration_links(integration, current_manifest, _droplet_rna_libraries(rna_root))
         if current.attrs['dna_provenance'] != integration['dna']:
             raise DownstreamQCError('DNA doublet 当前交付/QC已改变，拒绝发布或复用')
 
@@ -488,7 +494,8 @@ def export_droplet_single_cpg(result_dir, dna_project_root, *, dna_doublet_resul
                     or sha256_file(destination / 'DNA_doublet_scores.csv')
                     != dna_doublet['artifacts']['DNA_doublet_scores.csv']):
                 raise DownstreamQCError('DNA doublet 输入/判定已改变，请重新运行 DNA 分析')
-        current, _ = load_dna_qc(dna_root)
+        current, current_manifest = load_dna_qc(dna_root)
+        validate_droplet_integration_links(summary, current_manifest, _droplet_rna_libraries(rna_root))
         if current.attrs['dna_provenance'] != provenance:
             raise DownstreamQCError('SingleCpG 当前交付/QC已改变，请重新运行整合')
 
@@ -597,7 +604,7 @@ def export_droplet_single_cpg(result_dir, dna_project_root, *, dna_doublet_resul
         obs['DNA_doublet_score'] = scores.DNA_doublet_score.to_numpy()
         obs['DNA_doublet_status'] = pd.Categorical(scores.DNA_doublet_status)
     export_provenance = dict(source=str(source), source_identity=signature,
-                             dna=provenance, integration_summary_sha256=hashlib.sha256(marker_bytes).hexdigest(),
+                             dna=provenance, library_map=summary['library_map'], integration_summary_sha256=hashlib.sha256(marker_bytes).hexdigest(),
                              qc_artifacts=summary['qc_artifacts'], selection='all DNA cells including doublets and DNA-only',
                              rna_qc_prefix='RNA_', processor_sha256=downstream_source_sha256())
     if dna_doublet is not None:

@@ -23,7 +23,7 @@ usage() {
 conda [--check]               检查 control/rules/atlas/calling 环境和固定设计白名单
 conda [--update] [--conda P]  原子重建 control/rules/atlas，并准备独立 calling 环境
 atlas [--check]               登录节点准备 Census 离线参考；--check 只读核验本地资源
-calling [--check]             独立构建/检查 DD-MET5 calling 环境及固定设计白名单
+calling [--check]             独立构建/检查 DD calling 环境、两份设计白名单及 DD-MET3 配对表
 reference <species> ...        安装或构建到固定 Pipeline resources/<species>_reference/pg45s
   --source DIR [--link|--copy]
   --fasta FILE --gtf FILE
@@ -156,7 +156,7 @@ rna_darlin_setup_calling() {
   if [[ "${1:-}" == --check ]]; then
     (($#==1)) || { usage >&2; return 2; }
     rna_darlin_check_calling_env || return $?
-    "$RNA_DARLIN_RULE_ENV/bin/python" -c 'from lemmus.inputs import load_droplet_whitelist,droplet_whitelist_path; load_droplet_whitelist(droplet_whitelist_path())'
+    "$RNA_DARLIN_RULE_ENV/bin/python" -m lemmus prepare-droplet-whitelist --check
     return
   fi
   (($#==0)) || { usage >&2; return 2; }
@@ -195,11 +195,18 @@ rna_darlin_setup_calling() {
 
 # 从单一 envs.yaml 抽取一个角色，避免恢复 core/envs/ 多文件规格。
 rna_darlin_extract_env_role() {
-  local role="$1" output="$2"
-  awk -v role="$role" '
+  local role="$1" output="$2" apple_arm64=0
+  if [[ "$role" == atlas && "$(uname -s):$(uname -m)" == Darwin:arm64 ]]; then apple_arm64=1; fi
+  awk -v role="$role" -v apple_arm64="$apple_arm64" '
     $0 == role ":" {inside=1; next}
     inside && /^[^[:space:]][^:]*:/ {exit}
-    inside {sub(/^  /, ""); print}
+    inside {
+      if (/^  - osx-arm64: /) {
+        if (!apple_arm64) next
+        sub(/osx-arm64: /, "")
+      }
+      sub(/^  /, ""); print
+    }
   ' "$RNA_DARLIN_PIPELINE_ROOT/core/envs.yaml" > "$output" || return $?
   [[ -s "$output" ]] || { echo "ERROR: envs.yaml 缺少角色: $role" >&2; return 2; }
 }
@@ -313,7 +320,13 @@ rna_darlin_setup_conda() (
   "$conda_bin" env create --solver libmamba --prefix "$atlas" --file "$setup/atlas.yaml" || return $?
   "$control/bin/python" -c 'import jsonschema, yaml' || return $?
   "$rules/bin/python" -c 'import anndata, hdf5plugin, numpy, pandas, pysam, yaml' || return $?
-  "$atlas/bin/python" -c 'import anndata, cellxgene_census, igraph, leidenalg, scanpy, scvi, sklearn, skimage, hdf5plugin; from ALLCools.clustering.doublets import MethylScrublet' || return $?
+  PYTHONPATH="$RNA_DARLIN_PIPELINE_ROOT/core" "$atlas/bin/python" -c '
+from lemmus.downstream.annotation_human import _check_atlas_openmp, smoke_atlas_openmp
+_check_atlas_openmp()
+import anndata, cellxgene_census, igraph, leidenalg, scanpy, scvi, sklearn, skimage, hdf5plugin
+from ALLCools.clustering.doublets import MethylScrublet
+smoke_atlas_openmp()
+' || return $?
   local exe
   for exe in "${RNA_DARLIN_RULE_EXECUTABLES[@]}"; do [[ -x "$rules/$exe" ]] || { echo "ERROR: candidate missing $exe" >&2; return 1; }; done
   PATH="$rules/bin:$rules/lib/jvm/bin:$PATH" "$rules/bin/fastqc" --version >/dev/null || return $?
@@ -575,7 +588,7 @@ original = Path.cwd()
 diagnostics=io.StringIO()
 with open(os.devnull, 'w') as sink:
     for species in ('hg38', 'mm10'):
-        for protocol in ('cabernet', 'droplet'):
+        for protocol in ('cabernet', 'DD-MET3', 'DD-MET5'):
             project=tmp/f'{species}-{protocol}'
             with contextlib.redirect_stdout(sink):parser_fixture_main(['--project', str(project)])
             path=project/'00_config/config.yaml';config=yaml.safe_load(path.read_text())
@@ -605,7 +618,7 @@ PYDAG
     if (( required )); then echo "ERROR: full-DAG requires managed environments" >&2; return 1; fi
     echo "Snakemake full-DAG dry-run: SKIPPED (managed environment unavailable)"
   fi
-  echo "[6/6] Alopex cross-pipeline alignment (cabernet / droplet)"
+  echo "[6/6] Alopex cross-pipeline alignment (cabernet / DD-MET3 / DD-MET5)"
   rna_darlin_check_pipeline_alignment
   rm -rf -- "$tmp"; trap - EXIT
 )
@@ -661,7 +674,7 @@ rna_darlin_all() {
   else echo "ERROR: Atlas 离线参考未就绪；请在登录节点运行 bash core/doctor.sh atlas" >&2; status=1; fi
   echo "Doctor phase atlas offline reference: $((SECONDS-started))s"
   (( status == 0 )) || return "$status"
-  echo "Lemmus Doctor: READY (control/rules/atlas/calling, hg38/mm10 PG+45S, ME5, protocol DAGs)"
+  echo "Lemmus Doctor: READY (control/rules/atlas/calling, hg38/mm10 PG+45S, DD-MET3/DD-MET5, protocol DAGs)"
 }
 
 # 被 source 时只提供共享清单与函数；不解析参数、不执行维护动作。

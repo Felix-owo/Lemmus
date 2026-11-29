@@ -1,4 +1,4 @@
-"""DD-MET5 RNA：有界分块并行、原生接头匹配和按输入顺序提交。"""
+"""DD-MET3 / DD-MET5 RNA：有界分块并行、原生接头匹配和按输入顺序提交。"""
 
 from __future__ import annotations
 from .io import project_temporary_parent, validate_file_outputs, is_valid_fastq_quality, file_stat_identity, assert_file_states_unchanged
@@ -105,12 +105,12 @@ def _process(payload):
 
 
 def preprocess_droplet_rna(
-    r1: Path, r2: Path, output_r1: Path, output_r2: Path, qc: Path, *, threads: int
+    r1: Path, r2: Path, output_r1: Path, output_r2: Path, qc: Path, *, threads: int, protocol: str = "DD-MET5"
 ) -> dict:
-    """按原生四步匹配处理配对块；worker 全部成功后提交 FASTQ，QC 最后提交。"""
-    from .config import DROPLET_R2_ADAPTERS, DROPLET_SOURCE_COMMIT
+    """按所选协议的 R2 接头顺序处理配对块。所有 worker 成功后提交 FASTQ，最后提交 QC。"""
+    from .config import DD_CHEMISTRIES, DROPLET_SOURCE_COMMIT
 
-    adapters = DROPLET_R2_ADAPTERS
+    adapters = DD_CHEMISTRIES[protocol].adapters
     source_commit = DROPLET_SOURCE_COMMIT
     import dnaio, cutadapt, isal
     from isal import igzip, igzip_threaded
@@ -219,10 +219,10 @@ def preprocess_droplet_rna(
                 "passed_pairs",
             )
         ):
-            raise ValueError("DD-MET5 preprocessing pair accounting failed")
+            raise ValueError("DD RNA preprocessing pair accounting failed")
         metrics.update(
-            protocol="droplet",
-            chemistry="DD-MET5",
+            protocol=protocol,
+            chemistry=protocol,
             cutadapt_version=cutadapt.__version__,
             source_commit=source_commit,
             adapters=list(adapters),
@@ -260,9 +260,11 @@ def preprocess_droplet_main(argv=None):
     parser = argparse.ArgumentParser()
     for arg in ("r1", "r2", "output-r1", "output-r2", "qc"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    from .config import DD_CHEMISTRIES
+    parser.add_argument("--protocol", choices=DD_CHEMISTRIES, required=True)
     parser.add_argument("--threads", type=int, required=True)
     args = parser.parse_args(argv)
     preprocess_droplet_rna(
-        args.r1, args.r2, args.output_r1, args.output_r2, args.qc, threads=args.threads
+        args.r1, args.r2, args.output_r1, args.output_r2, args.qc, threads=args.threads, protocol=args.protocol
     )
     return 0

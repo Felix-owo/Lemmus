@@ -727,7 +727,7 @@ def _read_yaml(path):
     if path is None:
         return {}
     document = read_config_mapping(path)
-    if {'schema_version', 'pipeline_mode', 'cabernet', 'droplet'}.intersection(document):
+    if {'schema_version', 'pipeline_mode', 'cabernet', 'DD-MET3', 'DD-MET5', 'droplet'}.intersection(document):
         validate_config(document)
     return select_config(document)
 
@@ -787,7 +787,7 @@ def _cell_name_maps(raw_config):
         if not Path(path).is_file():
             raise FileNotFoundError(f'{label}不存在: {path}')
     # 当前DAG已把各模态raw名称映射为sample_id；raw名称不进入canonical身份域。
-    project_by_sample = {row['sample_id']:row['sample_id'] for row in read_manifest(manifest)[1]}
+    project_by_sample = {row['sample_id']:row['sample_id'] for row in read_manifest(manifest, expected_protocol="cabernet")[1]}
     plate_by_rna_barcode = {}
     seen_plates, seen_orders = set(), set()
     for row in _read_csv_rows(barcode_map):
@@ -1112,7 +1112,7 @@ def merge_barcodes(input_files, samples, template, locus, output, *, configfile,
                           [output, *([checksum_output] if checksum_output is not None else [])])
     if len(input_files) != len(samples):
         raise ValueError('--input-files and --samples must have the same length')
-    source_roles = darlin_source_roles(read_manifest(manifest)[1],
+    source_roles = darlin_source_roles(read_manifest(manifest, expected_protocol="cabernet")[1],
                                       include_rna=raw_config.get('DARLIN', {}).get('include_rna_fastq', False))
     unknown = set(samples).difference(source_roles)
     if unknown:
